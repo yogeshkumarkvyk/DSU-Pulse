@@ -13,6 +13,7 @@ const iconPaths = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   map: '<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/>',
   pin: '<path d="M20 10c0 5-8 11-8 11S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+  locate: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   bag: '<path d="M5 8h14l1 13H4L5 8ZM9 8a3 3 0 0 1 6 0"/>',
@@ -52,6 +53,8 @@ const monthShort = d => new Date(`${d}T12:00:00`).toLocaleDateString('en-US',{mo
 const dayNum = d => new Date(`${d}T12:00:00`).getDate();
 const prettyDate = d => new Date(`${d}T12:00:00`).toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'});
 const timeNow = () => new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+const dsuCampusCenter = [12.66066921,77.4508399];
+let campusLeafletMap = null;
 const notificationFeed = [
   {id:'event-registration',sentAt:Date.now()-32*60*1000},
   {id:'request-update',sentAt:Date.now()-2*60*60*1000},
@@ -90,7 +93,7 @@ const pageInfo = {
   lost:['Lost & found','A campus-wide board for things misplaced or waiting to be claimed.'],
   marketplace:['Student marketplace','Buy, sell, and pass along useful things within the student community.'],
   hostel:['Hostel spaces','Find and reserve study rooms and private tables in towers you can access.'],
-  navigation:['Campus map','Find your destination and get a simple walking route around campus.'],
+  navigation:['Campus map','Explore campus and see your position on an interactive map.'],
   complaints:['Requests & reports','Track campus issues and service requests from one place.'],
   groups:['Group projects','Keep team tasks, members, and deadlines moving together.'],
   events:['Campus events','Discover what’s on and keep the events you plan to attend close by.'],
@@ -119,7 +122,8 @@ const state = {
   passwordShown:false, menu:null, modal:null, toastTimer:null, searchResults:[],
   lostTab:'all', lostQuery:'', lostLocation:'all', lostCategory:'all', lostDate:'all',
   marketTab:'browse', marketQuery:'', marketCategory:'all', marketCondition:'all', marketPrice:'all',
-  requestTab:'all', selectedDestination:'library', selectedEventCategory:'all', eventTab:'discover', eventQuery:'',
+  requestTab:'all', selectedEventCategory:'all', eventTab:'discover', eventQuery:'',
+  mapLocationStatus:'idle', userLocation:null, mapLocationError:'',
   hostelTower:'girls-1', hostelBookingDate:isoToday, hostelTab:'spaces', hostelReservations:[],
   events:[
     {id:'ev1',title:'Lantern Walk on the Quad',date:'2026-11-21',time:'6:30 PM',venue:'Founders Quad',category:'Community',desc:'A gentle evening walk through campus with lanterns, warm drinks, and live student music.',spots:48,registered:false},
@@ -156,13 +160,6 @@ const state = {
     {id:'A-4021',department:'Student wellbeing',date:'2026-11-07',time:'1:00 PM',status:'Completed'},
   ],
   chat:[{role:'assistant',text:'Hi Maya — I’m the DSU Pulse demo assistant. I can point you to student services, events, map locations, or appointment options. What would you like to find?',time:timeNow()}],
-  destinations:[
-    {id:'library',name:'East Library',type:'Study & research',icon:'book',building:'Library Quarter',hours:'Open until 11:00 PM',x:40,y:45,dist:'5 min walk'},
-    {id:'cafeteria',name:'Harbor Café',type:'Food & drink',icon:'coffee',building:'Student Union',hours:'Open until 7:00 PM',x:71,y:56,dist:'3 min walk'},
-    {id:'design',name:'Marlow Design Hall',type:'Academic building',icon:'building',building:'Arts Walk',hours:'Open until 9:00 PM',x:30,y:72,dist:'8 min walk'},
-    {id:'advising',name:'Student Advising',type:'Student services',icon:'users',building:'North Commons · Room 120',hours:'Open until 5:00 PM',x:67,y:28,dist:'6 min walk'},
-    {id:'wellbeing',name:'Wellbeing Center',type:'Student services',icon:'heart',building:'Garden Walk',hours:'Open until 6:00 PM',x:52,y:83,dist:'9 min walk'},
-  ],
 };
 
 function brand(compact = false) {
@@ -170,6 +167,7 @@ function brand(compact = false) {
 }
 
 function renderAuth() {
+  if(campusLeafletMap){campusLeafletMap.remove();campusLeafletMap=null;}
   const root = document.getElementById('app');
   if (state.authScreen === 'recovery') {
     root.innerHTML = `<main class="auth-layout">
@@ -216,8 +214,10 @@ function fmtMoney(n) { return new Intl.NumberFormat('en-US',{style:'currency',cu
 function renderPage() {
   if (!state.authenticated) return renderAuth();
   const main = document.getElementById('page-content'); if (!main) return;
+  if(campusLeafletMap){campusLeafletMap.remove();campusLeafletMap=null;}
   const pages = { dashboard:renderDashboard, lost:renderLost, marketplace:renderMarketplace, hostel:renderHostelSpaces, navigation:renderNavigation, complaints:renderComplaints, groups:renderGroups, events:renderEvents, notices:renderNotices, appointments:renderAppointments };
   main.innerHTML = (pages[state.activePage] || renderDashboard)();
+  if(state.activePage==='navigation')requestAnimationFrame(mountCampusMap);
 }
 
 function renderDashboard() {
@@ -321,17 +321,67 @@ function renderHostelSpaces() {
   return `${pageHeading}${notice}<section class="hostel-picker card card-pad"><div class="section-title"><div><h2>Choose a tower</h2><p>You can use any tower assigned to your hostel group</p></div>${I('building')}</div><div class="hostel-tower-list">${towers.map(t=>`<button class="hostel-tower ${t.id===tower.id?'active':''}" data-hostel-tower="${t.id}" ${t.id===tower.id?'aria-pressed="true"':'aria-pressed="false"'}><span class="tower-mark">${I('building')}</span><span><strong>${esc(t.name)}</strong><small>${t.group==='girls'?'Girls’ hostel':'Boys’ hostel'}</small></span></button>`).join('')}</div><div class="hostel-open-status"><span class="hostel-card-icon">${I('clock')}</span><span><strong>Open 24/7</strong><small>Choose a date to see booked times, then select a start and end time.</small></span></div><label class="hostel-date-filter" for="hostel-booking-date"><span><strong>Check availability</strong><small>Bookings for the selected day</small></span><input class="control" type="date" id="hostel-booking-date" min="${isoToday}" value="${date}" /></label></section><div class="hostel-spaces-grid"><section class="card card-pad hostel-space-card"><div class="hostel-card-head"><span class="hostel-card-icon">${I('users')}</span><span class="pill teal">4 rooms</span></div><h2>Discussion rooms</h2><p>Reserve an enclosed room for a group study session.</p><div class="room-list">${roomRows}</div></section><section class="card card-pad hostel-space-card"><div class="hostel-card-head"><span class="hostel-card-icon private">${I('book')}</span><span class="pill teal">10 tables</span></div><h2>Private study tables</h2><p>Individual tables separated by privacy boards.</p><button class="btn btn-secondary private-book-button" data-hostel-book="private" data-hostel-space="private-table">Choose time</button><div class="private-booking-list"><strong>Booked · ${prettyDate(date)}</strong>${privateRows||'<span class="booking-empty">No private tables booked for this date</span>'}</div></section></div><section class="hostel-amenities"><div class="section-title"><div><h2>Other spaces</h2><p>Walk-in spaces in ${esc(tower.name)}</p></div></div><div class="hostel-amenity-grid"><article class="card hostel-amenity"><span class="hostel-card-icon shared">${I('campus')}</span><div><h3>Shared study tables</h3><p>Walk-in · first come, first served.</p></div></article>${[['Gym','heart'],['Mini theatre','image'],['Meditation room','spark']].map(([name,icon])=>`<article class="card hostel-amenity"><span class="hostel-card-icon amenity">${I(icon)}</span><div><h3>${name}</h3><p>Walk-in access · Check tower notices for hours</p></div></article>`).join('')}</div></section>`;
 }
 
-function mapSvg() {
-  const dests=state.destinations;
-  const pins=dests.map(d=>`<g class="map-pin" tabindex="0" role="button" aria-label="${esc(d.name)}" data-destination="${d.id}"><circle cx="${d.x}%" cy="${d.y}%" r="${state.selectedDestination===d.id?12:9}" fill="${state.selectedDestination===d.id?'#168b83':'#fff'}" stroke="#17877d" stroke-width="2.5"/><circle cx="${d.x}%" cy="${d.y}%" r="3" fill="${state.selectedDestination===d.id?'#fff':'#168b83'}"/><text x="${d.x+2}%" y="${d.y-2}%" class="map-pin-label">${esc(d.name)}</text></g>`).join('');
-  return `<svg class="map-svg" viewBox="0 0 900 540" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Illustrative Dayananda Sagar University campus map"><rect width="900" height="540" fill="#e9f0ea"/><path d="M0 75 C180 105 240 40 375 80 S660 130 900 65M0 480 C170 435 245 500 405 453 S690 400 900 460" fill="none" stroke="#d3e4d6" stroke-width="46"/><path d="M-30 280 C140 225 230 328 370 260 S610 190 930 300M300 -30 C330 140 460 220 420 570M665 -20 C600 160 700 280 610 570" fill="none" stroke="#fffdf8" stroke-width="32"/><path d="M-30 280 C140 225 230 328 370 260 S610 190 930 300M300 -30 C330 140 460 220 420 570M665 -20 C600 160 700 280 610 570" fill="none" stroke="#d8ded5" stroke-width="2" stroke-dasharray="4 6"/><g fill="#d7e3d7"><rect x="96" y="92" width="110" height="63" rx="12"/><rect x="465" y="98" width="130" height="76" rx="12"/><rect x="704" y="95" width="116" height="64" rx="12"/><rect x="121" y="360" width="115" height="66" rx="12"/><rect x="493" y="366" width="125" height="68" rx="12"/><rect x="708" y="362" width="105" height="65" rx="12"/></g><g fill="#b6d5ba"><ellipse cx="270" cy="180" rx="75" ry="40"/><ellipse cx="766" cy="267" rx="53" ry="38"/><ellipse cx="306" cy="410" rx="47" ry="25"/></g><path d="M${dests.find(d=>d.id==='library').x*9} ${dests.find(d=>d.id==='library').y*5.4} Q440 235 ${dests.find(d=>d.id===state.selectedDestination).x*9} ${dests.find(d=>d.id===state.selectedDestination).y*5.4}" fill="none" stroke="#168b83" stroke-width="5" stroke-linecap="round" stroke-dasharray="3 10"/>${pins}<text x="36" y="518" fill="#7e9888" font-size="11" font-family="DM Sans">FOUNDERS QUAD</text><text x="653" y="516" fill="#7e9888" font-size="11" font-family="DM Sans">GARDEN WALK</text></svg>`;
-}
+const dsuGoogleEarthUrl='https://earth.google.com/web/search/Dayananda+Sagar+University,+Kanakapura,+Harohalli,+Karnataka/@12.66066921,77.4508399,709.40459806a,822.75740226d,35y,0h,0t,0r/data=Cj8aEQoNL2cvMTFmbnc5eGY1ZhgCIiYKJAm73LWaxdMpQBG0n58cqs4pQBmwLy4S4WRTQCFcidovh2NTQEICCAE6AwoBMEICCAA?authuser=0';
 function renderNavigation() {
-  const d=state.destinations.find(x=>x.id===state.selectedDestination)||state.destinations[0];
-  return `${heading('navigation')}<div class="inline-message" style="margin-bottom:14px">${I('info')} Illustrative sample map for Dayananda Sagar University. Replace with verified campus map data before launch.</div><div class="map-layout"><div class="map-card">${mapSvg()}<span class="map-overlay-label">${I('map')} NORTHBRIDGE · SAMPLE MAP</span><div class="map-zoom"><button aria-label="Zoom in" data-action="zoom-in">+</button><button aria-label="Zoom out" data-action="zoom-out">−</button></div></div><aside class="card card-pad"><div class="section-title"><div><h2>Find a place</h2><p>Choose a destination for a walking route</p></div></div><input class="control" id="destination-search" type="search" placeholder="Search campus places" aria-label="Search destinations" /><div class="destination-list" id="destination-list">${state.destinations.map(x=>`<button class="destination-option ${x.id===state.selectedDestination?'active':''}" data-destination="${x.id}"><span class="icon-wrap">${I(x.icon)}</span><span><strong>${esc(x.name)}</strong><span>${esc(x.type)}</span></span></button>`).join('')}</div><div id="destination-detail">${destinationDetail(d)}</div></aside></div>`;
+  const location=state.userLocation;
+  const filePreview=window.location.protocol==='file:';
+  const coords=location?`${location.latitude.toFixed(6)}, ${location.longitude.toFixed(6)}`:'12.660669, 77.450840';
+  const coordinateLabel=location?'Your location':'Campus center';
+  const status=filePreview?'Open the site at http://127.0.0.1:8000 to load the map and use location access.':state.mapLocationStatus==='loading'?'Waiting for the browser location response…':state.mapLocationStatus==='success'?`Your position is marked on the map. Accuracy: about ${Math.round(location.accuracy)} m.`:state.mapLocationStatus==='error'?esc(state.mapLocationError):'Use the location control on the map to ask your browser for access.';
+  const locationButtonLabel=state.mapLocationStatus==='loading'?'Finding your location…':location?'Refresh my location':'Show my location';
+  return `${heading('navigation')}<div class="map-layout"><div class="map-card map-card-live"><div id="campus-map" class="campus-leaflet-map" role="application" aria-label="Interactive map of the Dayananda Sagar University campus"><span class="map-load-message">Loading interactive map…</span></div><button class="map-locate-control" type="button" data-action="show-location" aria-label="${locationButtonLabel}" title="${locationButtonLabel}" ${state.mapLocationStatus==='loading'||filePreview?'disabled':''}>${I('locate')}</button></div><aside class="card card-pad map-location-card"><span class="eyebrow"><i class="eyebrow-dot"></i> MAIN CAMPUS</span><h2>Dayananda Sagar University</h2><p class="muted">Kanakapura · Harohalli · Karnataka</p><div class="map-coordinates"><span>${coordinateLabel}</span><strong>${coords}</strong></div><div class="map-location-status" role="status" aria-live="polite">${status}</div><p class="tiny muted map-caption">Your location is requested only when you press the map control. Drag or zoom to explore campus.</p><a class="map-earth-link" href="${dsuGoogleEarthUrl}" target="_blank" rel="noopener noreferrer">${I('map')} Open the original 3D view in Google Earth ${I('arrow')}</a></aside></div>`;
 }
-function destinationDetail(d) {
-  return `<div class="route-banner">${I('route')}<span><strong>${esc(d.dist)} from the central quad</strong><br/>Step-free route available</span></div><div class="tiny muted" style="margin-bottom:9px"><strong style="color:var(--ink)">${esc(d.building)}</strong><br/>${esc(d.hours)}</div><ol class="route-steps"><li>Start at the central quad path</li><li>Follow the covered garden walk</li><li>Turn toward ${esc(d.name)}</li></ol>`;
+
+function mountCampusMap() {
+  const element=document.getElementById('campus-map');
+  if(!element)return;
+  if(window.location.protocol==='file:'){
+    element.innerHTML='<div class="map-load-error" role="status">The map provider blocks pages opened directly from disk. Run <code>node local-server.cjs</code>, then open <code>http://127.0.0.1:8000</code>.</div>';
+    return;
+  }
+  if(!window.L){element.innerHTML='<div class="map-load-error" role="status">The interactive map could not load. Check your internet connection, or open the original view in Google Earth.</div>';return;}
+  element.replaceChildren();
+  const center=state.userLocation?[state.userLocation.latitude,state.userLocation.longitude]:dsuCampusCenter;
+  campusLeafletMap=L.map(element,{zoomControl:true,scrollWheelZoom:true}).setView(center,17);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+    maxZoom:19,
+    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>',
+  }).addTo(campusLeafletMap);
+  L.circleMarker(dsuCampusCenter,{radius:9,color:'#ffffff',weight:2,fillColor:'#367c72',fillOpacity:1})
+    .addTo(campusLeafletMap).bindPopup('<strong>Dayananda Sagar University</strong><br>Main campus');
+  if(state.userLocation){
+    const userPoint=[state.userLocation.latitude,state.userLocation.longitude];
+    L.circle(userPoint,{radius:Math.max(10,state.userLocation.accuracy),color:'#1769d2',weight:1,fillColor:'#4285f4',fillOpacity:.14})
+      .addTo(campusLeafletMap);
+    L.circleMarker(userPoint,{radius:8,color:'#ffffff',weight:3,fillColor:'#1a73e8',fillOpacity:1})
+      .addTo(campusLeafletMap).bindPopup('You are here').openPopup();
+  }
+  L.control.scale({imperial:false}).addTo(campusLeafletMap);
+  requestAnimationFrame(()=>campusLeafletMap?.invalidateSize());
+}
+
+function requestUserLocation() {
+  if(!navigator.geolocation){
+    state.mapLocationStatus='error';
+    state.mapLocationError='This browser does not provide location access.';
+    renderPage();
+    return;
+  }
+  state.mapLocationStatus='loading';
+  state.mapLocationError='';
+  state.userLocation=null;
+  renderPage();
+  navigator.geolocation.getCurrentPosition(position=>{
+    state.userLocation={latitude:position.coords.latitude,longitude:position.coords.longitude,accuracy:position.coords.accuracy};
+    state.mapLocationStatus='success';
+    state.mapLocationError='';
+    renderPage();
+    showToast('Your current location is marked on the map.');
+  },error=>{
+    state.mapLocationStatus='error';
+    state.mapLocationError=error.code===1?'Location access was denied. Allow location for this site in your browser, then try again.':error.code===2?'Your device could not determine a location. Check that location services are on.':error.code===3?'The location request timed out. Try again.':'Your location could not be determined.';
+    renderPage();
+  },{enableHighAccuracy:true,timeout:20000,maximumAge:0});
 }
 
 function renderComplaints() {
@@ -510,7 +560,6 @@ document.addEventListener('click', e => {
     state.hostelReservations=state.hostelReservations.filter(item=>item.id!==reservation.id);
     closeModal();state.hostelTab='bookings';renderPage();showToast('Booking cancelled in this demo.');return;
   }
-  if(target.dataset.destination){state.selectedDestination=target.dataset.destination;renderPage();return;}
   if(target.dataset.detailLost){showDetail('lost',target.dataset.detailLost);return;}
   if(target.dataset.detailMarket){showDetail('market',target.dataset.detailMarket);return;}
   if(target.dataset.editMarket){const item=state.listings.find(x=>x.id===target.dataset.editMarket);if(item)listingModal(item);return;}
@@ -521,6 +570,7 @@ document.addEventListener('click', e => {
   if(target.dataset.taskDone){for(const p of state.projects){const task=p.tasks.find(t=>t.id===target.dataset.taskDone);if(task){task.status='done';break;}}renderPage();showToast('Task marked complete in your demo workspace.');return;}
   if(target.dataset.cancelAppointment){state.appointments=state.appointments.filter(a=>a.id!==target.dataset.cancelAppointment);renderPage();showToast('Demo appointment cancelled.');return;}
   const action=target.dataset.action;
+  if(action==='show-location'){requestUserLocation();return;}
   if(action==='toggle-password') {state.passwordShown=!state.passwordShown;const input=document.getElementById('password');if(input)input.type=state.passwordShown?'text':'password';target.innerHTML=I(state.passwordShown?'eyeOff':'eye');target.setAttribute('aria-label',state.passwordShown?'Hide password':'Show password');return;}
   if(action==='recover'){state.authScreen='recovery';renderAuth();return;}
   if(action==='auth-back'){state.authScreen='login';renderAuth();return;}
@@ -536,7 +586,6 @@ document.addEventListener('click', e => {
   if(action==='new-task'){taskModal();return;}
   if(action==='profile'){closeModal();openModal('Student profile','Your DSU Pulse student account information.',`<div class="activity-row" style="padding-top:0"><span class="avatar">MC</span><span class="activity-main"><strong>${esc(state.user.name)}</strong><span>${esc(state.user.email)}</span></span></div><div class="table-wrap"><table class="data-table"><tbody><tr><td>University ID</td><td><strong>${esc(state.user.id)}</strong></td></tr><tr><td>Program</td><td><strong>${esc(state.user.major)}</strong></td></tr><tr><td>Year</td><td><strong>${esc(state.user.year)}</strong></td></tr><tr><td>Access</td><td>Student demo</td></tr></tbody></table></div><div class="inline-message" style="margin-top:13px">Profile details are sample content for the prototype.</div>`);return;}
   if(action==='express-interest'||action==='claim-item'){closeModal();showToast('Interest saved locally. No message was sent.');return;}
-  if(action==='zoom-in'||action==='zoom-out'){showToast('Illustrative map zoom controls are for preview only.');return;}
 });
 
 document.addEventListener('input', e => {
@@ -545,9 +594,6 @@ document.addEventListener('input', e => {
   if(el.dataset.filter==='lost-query'){state.lostQuery=el.value;const pos=el.selectionStart;renderPage();const n=document.querySelector('[data-filter="lost-query"]');if(n){n.focus();n.setSelectionRange(pos,pos);}return;}
   if(el.dataset.filter==='market-query'){state.marketQuery=el.value;const pos=el.selectionStart;renderPage();const n=document.querySelector('[data-filter="market-query"]');if(n){n.focus();n.setSelectionRange(pos,pos);}return;}
   if(el.dataset.filter==='event-query'){state.eventQuery=el.value;const pos=el.selectionStart;renderPage();const n=document.querySelector('[data-filter="event-query"]');if(n){n.focus();n.setSelectionRange(pos,pos);}return;}
-  if(el.id==='destination-search'){
-    const q=el.value.toLowerCase();document.querySelectorAll('.destination-option').forEach(btn=>{btn.style.display=btn.innerText.toLowerCase().includes(q)?'flex':'none';});return;
-  }
 });
 document.addEventListener('change', e => {
   const el=e.target;
@@ -626,7 +672,6 @@ document.addEventListener('submit', e => {
 document.addEventListener('keydown', e=>{
   if(e.key==='Escape'){closeModal();document.querySelectorAll('.utility-menu').forEach(m=>m.classList.remove('is-open'));document.getElementById('search-popover')?.classList.remove('is-open');closeMobileMenu();}
   if(e.key==='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)&&state.authenticated){e.preventDefault();document.getElementById('global-search-input')?.focus();}
-  if((e.key==='Enter'||e.key===' ')&&e.target.matches('.map-pin')){e.preventDefault();state.selectedDestination=e.target.dataset.destination;renderPage();}
 });
 document.addEventListener('click', e=>{
   if(!e.target.closest('.menu-anchor') && !e.target.closest('[data-menu-toggle]')) document.querySelectorAll('.utility-menu').forEach(m=>m.classList.remove('is-open'));
